@@ -1,200 +1,154 @@
-﻿
-/*
+﻿/*
  * DEMETER - Scout Robot
- * Inspects plants: captures image with arm-mounted camera, reads soil moisture.
- * Uses snake pattern navigation.
+ * Inspects orchard grid cells: captures fruit image via ESP32-CAM UART,
+ * reads soil moisture, and posts structured telemetry to /scout_data.
  */
 
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <ESP32Servo.h>
 
-// WiFi credentials
-const char* ssid = "YOUR_WIFI_SSID";
-const char* password = "";
+#if __has_include("../common/secrets.h")
+#include "../common/secrets.h"
+#else
+#include "../common/secrets.example.h"
+#endif
 
-// Server URL
-const char* serverUrl = "http://YOUR_SERVER_IP:5000/scout_data";
+#include "../common/motor_control.hpp"
 
-// Motor pins (L298N)
-#define IN1 18
-#define IN2 19
-#define IN3 21
-#define IN4 22
-#define ENA 23
-#define ENB 25
-
-// Ultrasonic sensors
+// Ultrasonic sensors (GPIO 4 used for TRIG_RIGHT to avoid GPIO 14 collision with ARM_SHOULDER)
 #define TRIG_FRONT 32
 #define ECHO_FRONT 33
-#define TRIG_LEFT 26
-#define ECHO_LEFT 27
-#define TRIG_RIGHT 14
+#define TRIG_LEFT  26
+#define ECHO_LEFT  27
+#define TRIG_RIGHT 4
 #define ECHO_RIGHT 12
 
-// Soil moisture sensor (analog)
+// Soil moisture sensor (analog input-only pin)
 #define SOIL_PIN 34
 
-// Arm servos (example using PWM)
-#define ARM_BASE 13
+// Arm servos
+#define ARM_BASE     13
 #define ARM_SHOULDER 14
-#define ARM_ELBOW 15
-#define ARM_WRIST 16
+#define ARM_ELBOW    15
+#define ARM_WRIST    16
 
-// Communication with ESP32-CAM over UART
+// Communication with ESP32-CAM over UART2
 #define CAM_SERIAL Serial2
-#define CAM_BAUD 921600
+#define CAM_BAUD   921600
 
-// Navigation calibration
-unsigned long FORWARD_TIME_60CM = 1200;
-unsigned long TURN_TIME_90DEG = 800;
-unsigned long PAUSE_AT_PLANT = 3000;
-
-// Grid settings
+const unsigned long FORWARD_TIME_60CM = 1200;
+const unsigned long TURN_TIME_90DEG   = 800;
+const unsigned long PAUSE_AT_PLANT    = 1500;
 const int ROWS = 3;
 const int COLS = 3;
 
-// Motor speed
-int motorSpeed = 150;
+Servo armBase, armShoulder, armElbow, armWrist;
 
-// Forward declarations
-void setupPins();
-void moveForward(unsigned long duration);
-void turnLeft();
-void turnRight();
-void stopMotors();
-void setMotorSpeed(int spd);
-float readUltrasonic(int trig, int echo);
-int readSoilMoisture();
-void captureImage();
-void sendData(float moisture, String imageBase64);
-void positionArmForCapture();
-void resetArm();
+void setupPins() {
+    demeter::initMotors(150);
+    pinMode(TRIG_FRONT, OUTPUT);
+    pinMode(ECHO_FRONT, INPUT);
+    pinMode(TRIG_LEFT, OUTPUT);
+    pinMode(ECHO_LEFT, INPUT);
+    pinMode(TRIG_RIGHT, OUTPUT);
+    pinMode(ECHO_RIGHT, INPUT);
+    pinMode(SOIL_PIN, INPUT);
+
+    armBase.attach(ARM_BASE);
+    armShoulder.attach(ARM_SHOULDER);
+    armElbow.attach(ARM_ELBOW);
+    armWrist.attach(ARM_WRIST);
+}
+
+int readSoilMoisture() {
+    return analogRead(SOIL_PIN);
+}
+
+void positionArmForCapture() {
+    armShoulder.write(115);
+    armElbow.write(75);
+    armWrist.write(90);
+}
+
+void resetArm() {
+    armShoulder.write(90);
+    armElbow.write(90);
+    armWrist.write(90);
+}
+
+bool captureImageFlag() {
+    CAM_SERIAL.write('C');  // trigger ESP32-CAM capture
+    unsigned long start = millis();
+    while (millis() - start < 1500) {
+        if (CAM_SERIAL.available()) {
+            char status = CAM_SERIAL.read();
+            return status == 'R';  // 'R' = rotten/infected detected
+        }
+    }
+    return false;
+}
+
+void sendScoutData(int x, int y, int moisture, bool infected) {
+    if (WiFi.status() != WL_CONNECTED) return;
+    HTTPClient http;
+    http.begin(String(SERVER_BASE_URL) + "/scout_data");
+    http.addHeader("Content-Type", "application/json");
+
+    StaticJsonDocument<256> doc;
+    doc["x"] = x;
+    doc["y"] = y;
+    doc["soil_moisture"] = moisture;
+    doc["infected"] = infected;
+
+    String payload;
+    serializeJson(doc, payload);
+    int code = http.POST(payload);
+    Serial.printf("POST /scout_data (%d,%d) -> HTTP %d\n", x, y, code);
+    http.end();
+}
 
 void setup() {
-  Serial.begin(115200);
-  CAM_SERIAL.begin(CAM_BAUD);
-  setupPins();
-  setMotorSpeed(motorSpeed);
-  
-  WiFi.begin(ssid, password);
-  while (WiFi.status() != WL_CONNECTED) delay(500);
-  Serial.println("WiFi connected");
-  
-  Serial.println("Scout starting grid inspection...");
-  delay(2000);
-  
-  // Snake navigation
-  for (int row = 0; row < ROWS; row++) {
-    bool goRight = (row % 2 == 0);
-    int steps = (row == 0) ? COLS : COLS; // simplified, adjust as needed
-    for (int col = 0; col < steps; col++) {
-      // At each plant
-      positionArmForCapture();
-      delay(500);
-      captureImage();  // commands ESP32-CAM to take photo and send back
-      int moisture = readSoilMoisture();
-      sendData(moisture, ""); // image would be sent separately
-      resetArm();
-      delay(PAUSE_AT_PLANT);
-      
-      // Move to next tile (except last col)
-      if (col < steps - 1) {
-        if (goRight) {
-          // face right
-          // assuming facing up initially; implement turn logic
-          turnRight();
-          moveForward(FORWARD_TIME_60CM);
-          turnLeft(); // back to up?
-        } else {
-          turnLeft();
-          moveForward(FORWARD_TIME_60CM);
-          turnRight();
+    Serial.begin(115200);
+    CAM_SERIAL.begin(CAM_BAUD);
+    setupPins();
+
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    while (WiFi.status() != WL_CONNECTED) delay(500);
+    Serial.println("Scout WiFi connected. Starting grid inspection...");
+
+    for (int row = 0; row < ROWS; row++) {
+        bool goRight = (row % 2 == 0);
+        for (int col = 0; col < COLS; col++) {
+            int gridX = goRight ? col : (COLS - 1 - col);
+            positionArmForCapture();
+            delay(400);
+            bool infected = captureImageFlag();
+            int moisture = readSoilMoisture();
+            sendScoutData(gridX, row, moisture, infected);
+            resetArm();
+            delay(PAUSE_AT_PLANT);
+
+            if (col < COLS - 1) {
+                if (goRight) {
+                    demeter::turnRight(TURN_TIME_90DEG);
+                    demeter::moveForward(FORWARD_TIME_60CM);
+                    demeter::turnLeft(TURN_TIME_90DEG);
+                } else {
+                    demeter::turnLeft(TURN_TIME_90DEG);
+                    demeter::moveForward(FORWARD_TIME_60CM);
+                    demeter::turnRight(TURN_TIME_90DEG);
+                }
+            }
         }
-      }
+        if (row < ROWS - 1) {
+            demeter::moveForward(FORWARD_TIME_60CM);
+        }
     }
-    // Move up to next row if not last
-    if (row < ROWS - 1) {
-      // at end of row, face up and move
-      // ... orientation handling
-    }
-  }
-  Serial.println("Inspection complete");
+    Serial.println("Scout grid sweep complete.");
 }
 
 void loop() {
-  // nothing
-}
-
-// ========== Motor Functions ==========
-void setMotorSpeed(int spd) {
-  analogWrite(ENA, spd);
-  analogWrite(ENB, spd);
-}
-void moveForward(unsigned long duration) {
-  digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
-  digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
-  delay(duration);
-  stopMotors();
-}
-void turnLeft() {
-  digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH);
-  digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
-  delay(TURN_TIME_90DEG);
-  stopMotors();
-}
-void turnRight() {
-  digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
-  digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH);
-  delay(TURN_TIME_90DEG);
-  stopMotors();
-}
-void stopMotors() {
-  digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
-  digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
-}
-
-// ========== Sensors ==========
-float readUltrasonic(int trig, int echo) {
-  digitalWrite(trig, LOW); delayMicroseconds(2);
-  digitalWrite(trig, HIGH); delayMicroseconds(10);
-  digitalWrite(trig, LOW);
-  long duration = pulseIn(echo, HIGH);
-  return duration * 0.034 / 2;
-}
-int readSoilMoisture() {
-  return analogRead(SOIL_PIN);
-}
-
-// ========== Arm Control ==========
-void positionArmForCapture() {
-  // Move arm to preset angle for plant viewing
-  // Use servo library or ESP32 ledc
-  // Example: write angle to servos
-}
-void resetArm() {
-  // Return to stowed position
-}
-
-// ========== Image Capture via UART ==========
-void captureImage() {
-  CAM_SERIAL.println("CAPTURE");
-  // Wait for image data (similar to previous code)
-  // Receive JPEG and forward to server
-}
-
-// ========== Data Transmission ==========
-void sendData(float moisture, String imageBase64) {
-  if (WiFi.status() == WL_CONNECTED) {
-    HTTPClient http;
-    http.begin(serverUrl);
-    http.addHeader("Content-Type", "application/json");
-    StaticJsonDocument<2000> doc;
-    doc["moisture"] = moisture;
-    // doc["image"] = imageBase64; // might be too large, send separately
-    String json;
-    serializeJson(doc, json);
-    int httpCode = http.POST(json);
-    http.end();
-  }
+    delay(1000);
 }
