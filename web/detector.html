@@ -160,8 +160,10 @@
 
 <script>
     // ----- CONFIGURATION -----
-    // Replace with your laptop's IP address and port where server.py runs
-    const SERVER_URL = 'http://YOUR_SERVER_IP:5000/predict';
+    // Defaults to same-origin /predict when served directly by server/server.py
+    const SERVER_URL = window.location.protocol.startsWith('http')
+        ? `${window.location.origin}/predict`
+        : 'http://localhost:5000/predict';
     // -------------------------
 
     const video = document.getElementById('video');
