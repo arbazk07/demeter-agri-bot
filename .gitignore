@@ -1,0 +1,22 @@
+# Secrets & local hardware configs
+secrets.h
+config.local.h
+.env
+
+# Generated C model headers & large media
+model.h
+*.mp4
+*.mov
+*.avi
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Build / IDE / OS
+.pio/
+.vscode/
+.DS_Store
+Thumbs.db

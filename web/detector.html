@@ -1,0 +1,261 @@
+﻿<!DOCTYPE html>
+<html>
+<head>
+    <title>DEMETER – Mobile Fruit Detector</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=yes">
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: linear-gradient(135deg, #1a5f7a 0%, #0d3b4a 100%);
+            min-height: 100vh;
+            margin: 0;
+            padding: 20px;
+            color: #333;
+        }
+        .container {
+            max-width: 600px;
+            margin: 0 auto;
+            background: white;
+            border-radius: 28px;
+            overflow: hidden;
+            box-shadow: 0 20px 40px rgba(0,0,0,0.3);
+        }
+        .header {
+            background: #2c8f5e;
+            padding: 20px;
+            text-align: center;
+            color: white;
+            border-bottom: 4px solid #f4c542;
+        }
+        .header h1 {
+            margin: 0;
+            font-size: 1.8rem;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 12px;
+        }
+        .camera-area {
+            text-align: center;
+            background: #000;
+            padding: 0;
+        }
+        video {
+            width: 100%;
+            max-height: 400px;
+            object-fit: cover;
+            display: block;
+        }
+        .controls {
+            padding: 20px;
+            text-align: center;
+        }
+        button {
+            background: #2c8f5e;
+            border: none;
+            color: white;
+            font-size: 1.2rem;
+            font-weight: bold;
+            padding: 12px 24px;
+            border-radius: 50px;
+            cursor: pointer;
+            box-shadow: 0 4px 10px rgba(0,0,0,0.2);
+            transition: 0.2s;
+            width: 80%;
+        }
+        button:active {
+            transform: scale(0.98);
+        }
+        .result-area {
+            padding: 20px;
+            background: #f8f9fa;
+            border-top: 1px solid #e0e0e0;
+        }
+        .result-card {
+            background: white;
+            border-radius: 20px;
+            padding: 20px;
+            text-align: center;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.05);
+        }
+        .result-title {
+            font-size: 1.8rem;
+            font-weight: bold;
+            margin-bottom: 16px;
+        }
+        .healthy { color: #2c8f5e; }
+        .infected { color: #e53e3e; }
+        .bar-container {
+            margin: 16px 0;
+            text-align: left;
+        }
+        .bar-label {
+            display: flex;
+            justify-content: space-between;
+            margin-bottom: 5px;
+        }
+        .bar-bg {
+            background: #e2e8f0;
+            border-radius: 20px;
+            overflow: hidden;
+            height: 28px;
+        }
+        .bar-fill {
+            background: #2c8f5e;
+            width: 0%;
+            height: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+            padding-right: 10px;
+            color: white;
+            font-weight: bold;
+            transition: width 0.5s;
+        }
+        .fill-infected { background: #e53e3e; }
+        .error { color: #c53030; background: #fed7d7; padding: 12px; border-radius: 16px; }
+        .loading-spinner {
+            display: inline-block;
+            width: 40px;
+            height: 40px;
+            border: 4px solid rgba(44,143,94,0.2);
+            border-top-color: #2c8f5e;
+            border-radius: 50%;
+            animation: spin 0.8s linear infinite;
+            margin: 10px auto;
+        }
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+        footer {
+            text-align: center;
+            font-size: 0.7rem;
+            padding: 12px;
+            background: #e9ecef;
+            color: #6c757d;
+        }
+    </style>
+</head>
+<body>
+<div class="container">
+    <div class="header">
+        <h1><span>🍎</span> DEMETER <span>🤖</span></h1>
+        <p>Mobile Fruit Detector</p>
+    </div>
+    <div class="camera-area">
+        <video id="video" autoplay playsinline muted></video>
+    </div>
+    <div class="controls">
+        <button id="captureBtn">📸 Capture & Detect</button>
+    </div>
+    <div class="result-area" id="resultArea" style="display: none;">
+        <!-- dynamic content -->
+    </div>
+    <footer>
+        Point your phone at a fruit and tap the button.
+    </footer>
+</div>
+
+<canvas id="canvas" style="display: none;"></canvas>
+
+<script>
+    // ----- CONFIGURATION -----
+    // Replace with your laptop's IP address and port where server.py runs
+    const SERVER_URL = 'http://YOUR_SERVER_IP:5000/predict';
+    // -------------------------
+
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const captureBtn = document.getElementById('captureBtn');
+    const resultArea = document.getElementById('resultArea');
+
+    // 1. Request camera access
+    async function startCamera() {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+            video.srcObject = stream;
+        } catch (err) {
+            resultArea.style.display = 'block';
+            resultArea.innerHTML = `<div class="error">❌ Camera access denied or not available: ${err.message}</div>`;
+        }
+    }
+
+    // 2. Capture photo and send to server
+    async function captureAndDetect() {
+        // Disable button during detection
+        captureBtn.disabled = true;
+        const originalText = captureBtn.innerText;
+        captureBtn.innerText = '⏳ Detecting...';
+
+        // Draw current video frame onto hidden canvas
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+        // Convert canvas to JPEG Blob
+        canvas.toBlob(async (blob) => {
+            const formData = new FormData();
+            formData.append('image', blob, 'photo.jpg');
+
+            // Show loading animation
+            resultArea.style.display = 'block';
+            resultArea.innerHTML = `<div style="text-align:center;"><div class="loading-spinner"></div><p>Analyzing fruit health...</p></div>`;
+
+            try {
+                const response = await fetch(SERVER_URL, {
+                    method: 'POST',
+                    body: formData
+                });
+                const data = await response.json();
+
+                if (data.result) {
+                    const isHealthy = data.result === 'HEALTHY';
+                    const healthyPercent = (data.healthy * 100).toFixed(1);
+                    const infectedPercent = (data.infected * 100).toFixed(1);
+                    resultArea.innerHTML = `
+                        <div class="result-card">
+                            <div class="result-title ${isHealthy ? 'healthy' : 'infected'}">
+                                ${isHealthy ? '✅ HEALTHY' : '⚠️ INFECTED'}
+                            </div>
+                            <div class="bar-container">
+                                <div class="bar-label">
+                                    <span>🍃 Healthy</span>
+                                    <span>${healthyPercent}%</span>
+                                </div>
+                                <div class="bar-bg">
+                                    <div class="bar-fill" style="width: ${healthyPercent}%;"></div>
+                                </div>
+                            </div>
+                            <div class="bar-container">
+                                <div class="bar-label">
+                                    <span>🦠 Infected</span>
+                                    <span>${infectedPercent}%</span>
+                                </div>
+                                <div class="bar-bg">
+                                    <div class="bar-fill fill-infected" style="width: ${infectedPercent}%;"></div>
+                                </div>
+                            </div>
+                            <div class="timestamp" style="font-size:0.7rem; margin-top:16px;">
+                                🕒 ${new Date().toLocaleTimeString()}
+                            </div>
+                        </div>
+                    `;
+                } else {
+                    resultArea.innerHTML = `<div class="error">❌ Detection failed: ${data.error || 'Unknown error'}</div>`;
+                }
+            } catch (err) {
+                console.error(err);
+                resultArea.innerHTML = `<div class="error">🌐 Network error: Cannot reach server.<br>Make sure the server is running on ${SERVER_URL}</div>`;
+            } finally {
+                captureBtn.disabled = false;
+                captureBtn.innerText = originalText;
+            }
+        }, 'image/jpeg', 0.9);
+    }
+
+    startCamera();
+    captureBtn.addEventListener('click', captureAndDetect);
+</script>
+</body>
+</html>
